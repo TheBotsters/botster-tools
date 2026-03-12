@@ -2,9 +2,9 @@
 //
 // Usage:
 //
-//	sekdo providers
-//	sekdo <provider> actions
-//	sekdo <provider> <action> [args...] [--flags]
+//	sekdo capabilities
+//	sekdo <capability> actions
+//	sekdo <capability> <action> [args...] [--flags]
 package main
 
 import (
@@ -45,7 +45,7 @@ func main() {
 
 	command := remaining[0]
 
-	// "providers" — list all known providers
+	// "providers" — list all known provider schemas (local, no network)
 	if command == "providers" {
 		all := providers.All()
 		sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
@@ -62,13 +62,72 @@ func main() {
 		return
 	}
 
-	// Look up provider
-	schema := providers.Get(command)
-	if schema == nil {
-		fatal("unknown provider: " + command + "\nRun 'sekdo providers' to see available providers.")
+	// "capabilities" — list granted capabilities from Spine
+	if command == "capabilities" {
+		client, err := spine.NewClientFromEnv()
+		if err != nil {
+			fatal(err.Error())
+		}
+		caps, err := client.Capabilities()
+		if err != nil {
+			fatal(err.Error())
+		}
+		if jsonOutput {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			enc.Encode(caps)
+			return
+		}
+		if len(caps.Capabilities) == 0 {
+			fmt.Println("No capabilities granted.")
+			return
+		}
+		fmt.Printf("Capabilities for agent %q:\n\n", caps.Agent)
+		fmt.Printf("  %-20s %-12s %s\n", "CAPABILITY", "PROVIDER", "DESCRIPTION")
+		for _, c := range caps.Capabilities {
+			fmt.Printf("  %-20s %-12s %s\n", c.Name, c.Provider, c.DisplayName)
+		}
+		fmt.Println()
+		return
 	}
 
-	// "<provider> actions" or no action
+	// First arg is a capability name. Resolve it to a provider.
+	capabilityName := command
+
+	client, err := spine.NewClientFromEnv()
+	if err != nil {
+		fatal(err.Error())
+	}
+
+	caps, err := client.Capabilities()
+	if err != nil {
+		fatal(err.Error())
+	}
+
+	var cap *spine.Capability
+	for i := range caps.Capabilities {
+		if caps.Capabilities[i].Name == capabilityName {
+			cap = &caps.Capabilities[i]
+			break
+		}
+	}
+	if cap == nil {
+		fmt.Fprintf(os.Stderr, "sekdo: capability %q not found\n", capabilityName)
+		fmt.Fprintf(os.Stderr, "\nAvailable capabilities:\n")
+		for _, c := range caps.Capabilities {
+			fmt.Fprintf(os.Stderr, "  %-20s %s\n", c.Name, c.DisplayName)
+		}
+		os.Exit(1)
+	}
+
+	// Look up provider schema
+	schema := providers.Get(cap.Provider)
+	if schema == nil {
+		fatal(fmt.Sprintf("no local schema for provider %q (capability %q)\n"+
+			"Run 'sekdo providers' to see known provider schemas.", cap.Provider, capabilityName))
+	}
+
+	// "<capability> actions" or no action
 	if len(remaining) < 2 || remaining[1] == "actions" {
 		names := make([]string, 0, len(schema.Actions))
 		for name := range schema.Actions {
@@ -82,7 +141,7 @@ func main() {
 			enc.Encode(schema.Actions)
 			return
 		}
-		fmt.Printf("Actions for %s:\n\n", schema.DisplayName)
+		fmt.Printf("Actions for %s (capability %q):\n\n", schema.DisplayName, capabilityName)
 		fmt.Println("ACTION           DESCRIPTION")
 		for _, name := range names {
 			fmt.Printf("%-17s%s\n", name, schema.Actions[name].Description)
@@ -94,12 +153,12 @@ func main() {
 	action, ok := schema.Actions[actionName]
 	if !ok {
 		fatal(fmt.Sprintf("unknown action: %s for provider %s\nRun 'sekdo %s actions' to see available actions.",
-			actionName, schema.Name, schema.Name))
+			actionName, schema.Name, capabilityName))
 	}
 
 	// "--help" on action
 	if len(remaining) > 2 && remaining[2] == "--help" {
-		fmt.Printf("%s %s — %s\n\n", schema.Name, actionName, action.Description)
+		fmt.Printf("%s %s — %s\n\n", capabilityName, actionName, action.Description)
 		fmt.Printf("Method: %s\nPath:   %s\n", action.Method, action.Path)
 		if len(action.Params) > 0 {
 			fmt.Println("\nParameters:")
@@ -195,15 +254,15 @@ func main() {
 	}
 
 	proxyReq := &spine.ProxyRequest{
-		Provider: schema.Name,
-		Method:   action.Method,
-		URL:      url,
-		Headers:  headers,
-		Body:     bodyStr,
+		Capability: capabilityName,
+		Method:     action.Method,
+		URL:        url,
+		Headers:    headers,
+		Body:       bodyStr,
 	}
 
 	if verbose {
-		fmt.Fprintf(os.Stderr, "→ %s %s (provider: %s)\n", action.Method, url, schema.Name)
+		fmt.Fprintf(os.Stderr, "→ %s %s (capability: %s, provider: %s)\n", action.Method, url, capabilityName, cap.Provider)
 		if bodyStr != "" {
 			fmt.Fprintf(os.Stderr, "→ Body: %s\n", bodyStr)
 		}
@@ -217,11 +276,6 @@ func main() {
 	}
 
 	// Execute via Spine
-	client, err := spine.NewClientFromEnv()
-	if err != nil {
-		fatal(err.Error())
-	}
-
 	resp, err := client.Proxy(proxyReq)
 	if err != nil {
 		fatal(err.Error())
@@ -272,12 +326,18 @@ func splitArgs(args []string) (positional []string, flags map[string]string) {
 }
 
 func usage() {
-	fmt.Println(`Usage: sekdo <provider> <action> [args...] [flags]
+	fmt.Println(`Usage: sekdo <capability> <action> [args...] [flags]
 
 Discovery:
-  sekdo providers                List available providers
-  sekdo <provider> actions       List actions for a provider
-  sekdo <provider> <action> --help  Show action details
+  sekdo capabilities             List granted capabilities (from Spine)
+  sekdo providers                List known provider schemas (local)
+  sekdo <capability> actions     List actions for a capability
+  sekdo <capability> <action> --help  Show action details
+
+Examples:
+  sekdo github-botsters list-repos
+  sekdo github-botsters get-repo TheBotsters/book
+  sekdo hetzner list-servers
 
 Global flags:
   --json       JSON output

@@ -86,8 +86,9 @@ func main() {
 	}
 
 	fmt.Printf("Capabilities for agent %q:\n\n", caps.Agent)
+	fmt.Printf("  %-20s %-12s %s\n", "CAPABILITY", "PROVIDER", "DESCRIPTION")
 	for _, c := range filtered {
-		fmt.Printf("  %-16s %s\n", c.Provider, c.DisplayName)
+		fmt.Printf("  %-20s %-12s %s\n", c.Name, c.Provider, c.DisplayName)
 	}
 	fmt.Println()
 }
